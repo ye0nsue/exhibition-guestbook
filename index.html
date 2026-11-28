@@ -96,6 +96,8 @@
   .masonry{columns:4 220px; column-gap:22px}
   .masonry figure{margin:0 0 22px; break-inside:avoid; background:#fff; box-shadow:0 6px 18px rgba(0,0,0,.1); position:relative; cursor:pointer}
   .masonry img{display:block; width:100%; height:auto; min-height:120px; background:#ece8e0}
+  .masonry figure.archived img{opacity:.38; filter:grayscale(1)}
+  .arch-badge{position:absolute; left:10px; top:10px; background:var(--accent); color:#fff; font-size:13px; padding:5px 10px; border-radius:999px}
   .play-badge{position:absolute; right:10px; top:10px; background:rgba(20,18,15,.78); color:#fff; font-size:13px; padding:5px 10px; border-radius:999px}
   .gal-empty{text-align:center; color:var(--muted); padding:12vmin 4vmin; font-family:var(--serif); font-size:20px}
 
@@ -127,7 +129,7 @@
 </style>
 </head>
 <body>
-<div id="adminBadge" class="admin-badge hidden">관리자 모드 · 사진을 눌러 삭제</div>
+<div id="adminBadge" class="admin-badge hidden">관리자 모드 · 방명록을 눌러 보관하거나 삭제</div>
 
 <!-- ============ HOME : live camera ============ -->
 <section id="home" class="screen active">
@@ -212,6 +214,7 @@
   <div class="gal-head">
     <h2 id="galTitle">방명록</h2>
     <div style="display:flex; gap:10px">
+      <button class="ghost hidden" id="adminBtn" type="button">관리</button>
       <button class="ghost hidden" id="logoutBtn" type="button">로그아웃</button>
       <button class="ghost" id="galBack" type="button">처음으로</button>
     </div>
@@ -230,6 +233,7 @@
   </div>
   <div class="lb-actions">
     <button class="btn-light" id="lbClose" type="button">닫기</button>
+    <button class="btn-light hidden" id="lbArchive" type="button">보관하기</button>
     <button class="btn-danger hidden" id="lbDelete" type="button">삭제</button>
   </div>
 </div>
@@ -238,7 +242,7 @@
 <div class="overlay" id="confirmOv">
   <div class="dialog">
     <h3>삭제할까요?</h3>
-    <p>이 방명록 영상과 표지가 영구적으로 지워져요.</p>
+    <p>이 방명록의 영상·표지·자막이 저장소에서 영구적으로 지워져요. 되돌릴 수 없어요.<br>화면에서만 숨기려면 '보관하기'를 쓰세요.</p>
     <div class="dialog-actions">
       <button class="ghost" id="cfNo" type="button">취소</button>
       <button class="btn-danger" style="border:0;border-radius:999px;padding:10px 18px;font-size:15px" id="cfYes" type="button">삭제</button>
@@ -786,21 +790,26 @@
   /* ================= gallery ================= */
   async function loadEntries(){
     if(!state.sb) return;
-    const { data, error } = await state.sb.from("entries")
-      .select("id,created_at,name,transcript,frame,poster_path,video_path,video_dur")
+    const showAll = !!(state.admin && state.session);
+    let q = state.sb.from("entries")
+      .select("id,created_at,name,transcript,frame,poster_path,video_path,video_dur,hidden")
       .order("created_at", {ascending:false}).limit(500);
+    if(!showAll) q = q.eq("hidden", false);
+    const { data, error } = await q;
     if(error){ console.warn(error); return; }
     state.entries = data || [];
-    $("countLabel").textContent = state.entries.length ? "지금까지 " + state.entries.length + "개" : "";
+    const visible = state.entries.filter(e => !e.hidden).length;
+    $("countLabel").textContent = visible ? "지금까지 " + visible + "개" : "";
     renderGallery();
   }
   function renderGallery(){
-    const m = $("masonry"), ids = state.entries.map(e => e.id).join(",");
+    const m = $("masonry"), ids = state.entries.map(e => e.id + (e.hidden ? "h" : "")).join(",");
     $("galEmpty").classList.toggle("hidden", state.entries.length > 0);
     if(m.dataset.ids === ids) return;
     m.dataset.ids = ids; m.textContent = "";
     state.entries.forEach(e => {
       const fig = document.createElement("figure");
+      if(e.hidden){ fig.classList.add("archived"); const ab = document.createElement("span"); ab.className = "arch-badge"; ab.textContent = "보관됨"; fig.appendChild(ab); }
       const img = new Image(); img.loading = "lazy"; img.decoding = "async";
       img.alt = (e.name ? e.name + "님의 방명록" : "방명록"); img.src = publicUrl(e.poster_path);
       img.onerror = () => { fig.style.display = "none"; };
@@ -814,7 +823,10 @@
     state.lbEntry = e;
     $("lbImg").src = publicUrl(e.poster_path);
     const v = $("lbVid"); v.src = publicUrl(e.video_path); v.play().catch(()=>{});
-    $("lbDelete").classList.toggle("hidden", !(state.admin && state.session));
+    const adm = !!(state.admin && state.session);
+    $("lbDelete").classList.toggle("hidden", !adm);
+    $("lbArchive").classList.toggle("hidden", !adm);
+    $("lbArchive").textContent = e.hidden ? "다시 보이기" : "보관하기";
     $("lightbox").classList.add("open");
   }
   function closeLightbox(){
@@ -830,12 +842,32 @@
     if(!e) return;
     loading(true, "지우는 중…");
     try{
-      const d = await state.sb.from("entries").delete().eq("id", e.id);
+      // 1) 저장소에서 영상·표지 파일 삭제
+      const r = await state.sb.storage.from(BUCKET).remove([e.poster_path, e.video_path]);
+      if(r.error) throw r.error;
+      // 2) 방명록 기록 삭제
+      const d = await state.sb.from("entries").delete().eq("id", e.id).select("id");
       if(d.error) throw d.error;
-      await state.sb.storage.from(BUCKET).remove([e.poster_path, e.video_path]);
-      closeLightbox(); toast("삭제했어요"); await loadEntries();
-    }catch(err){ toast("삭제하지 못했어요."); }
+      if(!d.data || !d.data.length) throw new Error("row not deleted");
+      closeLightbox(); toast("삭제했어요. 저장소에서도 지워졌어요."); await loadEntries();
+    }catch(err){ console.warn(err); toast("삭제하지 못했어요. 로그인 상태를 확인해 주세요.", 3600); }
     loading(false);
+  });
+  $("lbArchive").addEventListener("click", async () => {
+    const e = state.lbEntry; if(!e) return;
+    const next = !e.hidden;
+    loading(true, next ? "보관하는 중…" : "다시 보이게 하는 중…");
+    try{
+      const u = await state.sb.from("entries").update({hidden: next}).eq("id", e.id).select("id");
+      if(u.error) throw u.error;
+      if(!u.data || !u.data.length) throw new Error("not updated");
+      closeLightbox(); toast(next ? "보관했어요. 방명록 화면에는 안 보여요." : "다시 방명록에 보이게 했어요.", 3200); await loadEntries();
+    }catch(err){ console.warn(err); toast("바꾸지 못했어요. 로그인 상태를 확인해 주세요.", 3600); }
+    loading(false);
+  });
+  $("adminBtn").addEventListener("click", () => {
+    state.admin = !state.admin; applyAdmin(); loadEntries();
+    toast(state.admin ? "관리자 모드: 방명록을 눌러 보관하거나 삭제할 수 있어요" : "관리자 모드를 껐어요", 3200);
   });
   $("toGallery").addEventListener("click", () => { loadEntries(); show("gallery"); });
   $("galBack").addEventListener("click", () => { closeLightbox(); show("home"); });
@@ -851,16 +883,18 @@
     if(error){ $("loginErr").textContent = "로그인하지 못했어요. 이메일과 비밀번호를 확인해 주세요."; return; }
     $("loginPw").value = ""; $("loginOv").classList.remove("open"); toast("로그인했어요. 이 아이패드에서 녹화할 수 있어요.");
   });
-  $("logoutBtn").addEventListener("click", async () => { await state.sb.auth.signOut(); state.admin = false; applyAdmin(); toast("로그아웃했어요"); });
+  $("logoutBtn").addEventListener("click", async () => { await state.sb.auth.signOut(); state.admin = false; applyAdmin(); loadEntries(); toast("로그아웃했어요"); });
   // long-press the title (2.5 s) to toggle admin (delete) mode
   (function(){
     let t = null; const el = $("siteTitle");
-    el.addEventListener("pointerdown", () => { t = setTimeout(() => { if(!state.session){ openLogin(); return; } state.admin = !state.admin; applyAdmin(); toast(state.admin ? "관리자 모드: 방명록 모아보기에서 삭제할 수 있어요" : "관리자 모드를 껐어요", 3200); }, 2500); });
+    el.addEventListener("pointerdown", () => { t = setTimeout(() => { if(!state.session){ openLogin(); return; } state.admin = !state.admin; applyAdmin(); loadEntries(); toast(state.admin ? "관리자 모드: 방명록 모아보기에서 보관·삭제할 수 있어요" : "관리자 모드를 껐어요", 3200); }, 2500); });
     ["pointerup","pointerleave","pointercancel"].forEach(ev => el.addEventListener(ev, () => clearTimeout(t)));
   })();
   function applyAdmin(){
     $("adminBadge").classList.toggle("hidden", !state.admin);
     $("logoutBtn").classList.toggle("hidden", !(state.admin && state.session));
+    $("adminBtn").classList.toggle("hidden", !state.session);
+    $("adminBtn").textContent = state.admin ? "관리 끝내기" : "관리";
   }
   function applySession(session){
     state.session = session || null;
@@ -870,6 +904,7 @@
       $("recBtn").classList.remove("hidden");
       if(!n.classList.contains("hidden") && n.dataset.kind === "login") n.classList.add("hidden");
       if(!state.cam) startCamera();
+      applyAdmin();
     } else {
       $("loginLink").classList.remove("hidden");
       $("recBtn").classList.add("hidden");

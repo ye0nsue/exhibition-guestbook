@@ -12,8 +12,10 @@ create table if not exists public.entries (
   frame       text check (frame in ('polaroid','film','label')),
   poster_path text not null,
   video_path  text not null,
-  video_dur   int  check (video_dur between 0 and 120)
+  video_dur   int  check (video_dur between 0 and 120),
+  hidden      boolean not null default false   -- 보관(화면에서 숨김)
 );
+alter table public.entries add column if not exists hidden boolean not null default false;
 
 alter table public.entries enable row level security;
 
@@ -21,11 +23,20 @@ alter table public.entries enable row level security;
 grant usage on schema public to anon, authenticated;
 grant select on public.entries to anon, authenticated;
 grant insert, delete on public.entries to authenticated;
+grant update (hidden) on public.entries to authenticated;
 
--- 누구나 방명록을 볼 수 있음
+-- 관람객은 보관되지 않은 방명록만, 운영자는 전부 볼 수 있음
 drop policy if exists "entries are public" on public.entries;
 create policy "entries are public" on public.entries
-  for select using (true);
+  for select to anon using (hidden = false);
+drop policy if exists "operator can see all" on public.entries;
+create policy "operator can see all" on public.entries
+  for select to authenticated using (true);
+
+-- 운영자만 보관/보이기 전환 가능
+drop policy if exists "operator can archive" on public.entries;
+create policy "operator can archive" on public.entries
+  for update to authenticated using (true) with check (true);
 
 -- 로그인한 운영자(전시장 아이패드)만 남기기·삭제 가능
 drop policy if exists "operator can insert" on public.entries;
